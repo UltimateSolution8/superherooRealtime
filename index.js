@@ -66,12 +66,12 @@ const redisOptions = {
 const redis = options.redis || new Redis(REDIS_URL, redisOptions);
 // The subscriber must never give up reconnecting — losing it means the gateway
 // silently stops delivering every backend event. Offline queueing is disabled
-// because a queued SUBSCRIBE replayed after reconnect is redundant: ioredis
-// re-subscribes on its own.
+// so we subscribe explicitly once each Redis connection is ready.
 const sub = options.sub || new Redis(REDIS_URL, {
   ...redisOptions,
   maxRetriesPerRequest: null,
   enableOfflineQueue: false,
+  autoResubscribe: false,
 });
 
 // helperId -> { taskId, buyerId, expiresAt }. Entries are removed when a task
@@ -195,6 +195,17 @@ function emitEvent(evt, source) {
   lastEventType = type || 'UNKNOWN';
   if (type === 'TASK_CREATED' || type === 'TASK_ASSIGNED' || type === 'TASK_STATUS_CHANGED') {
     persistTaskRoutingState(type, payload);
+  }
+
+  if (type === 'USER_REVOKED') {
+    const revokedUserId = payload.userId ? String(payload.userId) : '';
+    const revokedAtEpochSec = Number(payload.revokedAtEpochSec || Math.floor(Date.now() / 1000));
+    if (revokedUserId) {
+      redis.set(`him:user:${revokedUserId}:revoked_after`, String(revokedAtEpochSec), 'EX', 3600)
+        .catch((err) => console.error('Failed to persist user revocation watermark', err));
+      io.in(`user:${revokedUserId}`).disconnectSockets(true);
+    }
+    return;
   }
 
   if (type === 'CHAT_MESSAGE_RECEIVED') {
@@ -349,7 +360,7 @@ app.post('/internal/publish', (req, res) => {
   }
 });
 
-io.use((socket, next) => {
+io.use(async (socket, next) => {
   try {
     const token =
       (socket.handshake.auth && socket.handshake.auth.token) ||
@@ -362,6 +373,19 @@ io.use((socket, next) => {
     const decoded = jwt.verify(token, JWT_KEY, { algorithms: ['HS256'] });
     if (!decoded || decoded.type !== 'access' || !decoded.sub || !decoded.role) {
       return next(new Error('INVALID_TOKEN'));
+    }
+
+    try {
+      const revokedAfterRaw = await redis.get(`him:user:${decoded.sub}:revoked_after`);
+      if (revokedAfterRaw !== null && revokedAfterRaw !== undefined) {
+        const revokedAfter = Number(revokedAfterRaw);
+        const issuedAt = Number(decoded.iat || 0);
+        if (Number.isFinite(revokedAfter) && issuedAt <= revokedAfter) {
+          return next(new Error('TOKEN_REVOKED'));
+        }
+      }
+    } catch (err) {
+      console.error('Revocation lookup failed during socket handshake', err?.message || err);
     }
 
     socket.data.userId = decoded.sub;
@@ -535,28 +559,40 @@ io.on('connection', (socket) => {
   });
 });
 
-sub.subscribe(REDIS_CHANNEL, (err) => {
-  if (err) {
-    redisSubHealthy = false;
-    console.error('Failed to subscribe to', REDIS_CHANNEL, err);
-    return;
-  }
-  redisSubHealthy = true;
-  console.log('Subscribed to', REDIS_CHANNEL);
-});
+let subscriptionGeneration = 0;
+let subscriptionRetry = null;
+let stopping = false;
+
+function markSubscriberUnavailable() {
+  subscriptionGeneration += 1;
+  redisSubHealthy = false;
+  if (subscriptionRetry) clearTimeout(subscriptionRetry);
+  subscriptionRetry = null;
+}
+
+function subscribeWhenReady() {
+  if (stopping) return;
+  markSubscriberUnavailable();
+  const generation = subscriptionGeneration;
+  sub.subscribe(REDIS_CHANNEL, (err, channels) => {
+    if (stopping || generation !== subscriptionGeneration) return;
+    if (err || channels < 1) {
+      console.error('Failed to subscribe to', REDIS_CHANNEL, err?.message || 'no active channels');
+      if (sub.status === 'ready') subscriptionRetry = setTimeout(subscribeWhenReady, 2000);
+      return;
+    }
+    redisSubHealthy = true;
+    console.log('Subscribed to', REDIS_CHANNEL);
+  });
+}
 
 sub.on('error', (err) => {
-  redisSubHealthy = false;
   console.error('Redis subscriber error', err);
 });
-
-// ioredis re-subscribes automatically after a reconnect, but nothing used to
-// clear the unhealthy flag — so one transient blip left /health reporting a
-// permanently sick gateway that was in fact working.
-sub.on('ready', () => {
-  redisSubHealthy = true;
-  console.log('Redis subscriber ready');
-});
+sub.on('ready', subscribeWhenReady);
+sub.on('close', markSubscriberUnavailable);
+sub.on('end', markSubscriberUnavailable);
+if (sub.status === 'ready') subscribeWhenReady();
 
 redis.on('error', (err) => {
   console.error('Redis client error', err);
@@ -583,6 +619,8 @@ function start() {
 }
 
 async function stop() {
+  stopping = true;
+  markSubscriberUnavailable();
   clearInterval(recentEventsTimer);
   await new Promise((resolve) => io.close(resolve));
   await Promise.allSettled([

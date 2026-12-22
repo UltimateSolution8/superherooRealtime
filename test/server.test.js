@@ -11,7 +11,14 @@ class FakeRedis extends EventEmitter {
     super();
     this.hashes = new Map();
     this.sets = new Map();
+    this.strings = new Map();
     this.calls = [];
+    this.status = 'ready';
+  }
+  get(key) { return Promise.resolve(this.strings.get(key) ?? null); }
+  set(key, value) {
+    this.strings.set(key, String(value));
+    return Promise.resolve('OK');
   }
   subscribe(_channel, callback) { callback(null, 1); }
   quit() { return Promise.resolve(); }
@@ -65,7 +72,7 @@ function accessToken(secret, role = 'ADMIN', subject = 'admin-1') {
   });
 }
 
-async function fixture(t, redis = new FakeRedis()) {
+async function fixture(t, redis = new FakeRedis(), sub = new FakeRedis()) {
   const secret = 'a-test-access-secret-with-enough-entropy';
   const realtime = createRealtimeServer({
     env: {
@@ -75,13 +82,38 @@ async function fixture(t, redis = new FakeRedis()) {
       REALTIME_INTERNAL_SECRET: 'internal-test-secret',
     },
     redis,
-    sub: new FakeRedis(),
+    sub,
   });
   const address = await realtime.start();
   const baseUrl = `http://127.0.0.1:${address.port}`;
   t.after(() => realtime.stop());
   return { realtime, baseUrl, secret, redis };
 }
+
+test('waits for subscription acknowledgement on initial connection and reconnect', async (t) => {
+  const sub = new FakeRedis();
+  sub.status = 'connecting';
+  let ack;
+  sub.subscribe = (_channel, callback) => { ack = callback; };
+  const { baseUrl } = await fixture(t, new FakeRedis(), sub);
+  const health = async () => (await fetch(`${baseUrl}/health`)).status;
+
+  assert.equal(ack, undefined);
+  assert.equal(await health(), 503);
+  sub.status = 'ready';
+  sub.emit('ready');
+  assert.equal(await health(), 503);
+  ack(null, 1);
+  assert.equal(await health(), 200);
+  sub.status = 'reconnecting';
+  sub.emit('close');
+  ack(null, 1);
+  assert.equal(await health(), 503);
+  sub.status = 'ready';
+  sub.emit('ready');
+  ack(null, 1);
+  assert.equal(await health(), 200);
+});
 
 test('health endpoint reports the Redis subscription and rejects anonymous sockets', async (t) => {
   const { baseUrl } = await fixture(t);
@@ -255,6 +287,49 @@ test('terminal task status stops location forwarding even when helperId is omitt
   await heartbeatAccepted;
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(leaked, false);
+});
+
+test('USER_REVOKED disconnects active sockets and blocks reconnect with revoked token', async (t) => {
+  const redis = new FakeRedis();
+  const { baseUrl, secret } = await fixture(t, redis);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const oldToken = jwt.sign(
+    { role: 'BUYER', type: 'access', iat: nowSec - 5, exp: nowSec + 3600 },
+    deriveHmacKey(secret),
+    { algorithm: 'HS256', subject: 'deleted-user-1' },
+  );
+  const socket = createClient(baseUrl, {
+    transports: ['websocket'],
+    reconnection: false,
+    auth: { token: oldToken },
+  });
+  await once(socket, 'ready');
+  const disconnected = once(socket, 'disconnect');
+
+  const publish = await fetch(`${baseUrl}/internal/publish`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-realtime-secret': 'internal-test-secret',
+    },
+    body: JSON.stringify({
+      type: 'USER_REVOKED',
+      payload: { userId: 'deleted-user-1', revokedAtEpochSec: nowSec },
+    }),
+  });
+  assert.equal(publish.status, 202);
+  await disconnected;
+  assert.equal(await redis.get('him:user:deleted-user-1:revoked_after'), String(nowSec));
+
+  const retrySocket = createClient(baseUrl, {
+    transports: ['websocket'],
+    reconnection: false,
+    auth: { token: oldToken },
+  });
+  const [connectErr] = await once(retrySocket, 'connect_error');
+  assert.equal(connectErr.message, 'TOKEN_REVOKED');
+  retrySocket.close();
+  socket.close();
 });
 
 test('task creation does not trigger a fleet-wide helper refresh', async (t) => {
